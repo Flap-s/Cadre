@@ -18,6 +18,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         HotKeyManager.shared.registerAll()
         HistoryStore.shared.prune()
         Updater.shared.startAutomaticChecks()
+        TextRecognizer.warmUp()
 
         NotificationCenter.default.addObserver(forName: .recorderStateChanged, object: nil, queue: .main) { [weak self] _ in
             MainActor.assumeIsolated { self?.updateStatusItem() }

@@ -166,7 +166,8 @@ final class CaptureCoordinator {
 
     private func recognizeText(_ sel: OverlaySelection) async {
         guard let captured = await grab(sel) else { return }
-        HUD.show("Recognizing text…", symbol: "text.viewfinder", duration: 30)
+        // Stays up until the result replaces it; the first read after launch can take a while.
+        HUD.show("Recognizing text…", symbol: "text.viewfinder", duration: 180)
         do {
             let text = try await TextRecognizer.recognize(captured.image)
             if text.isEmpty {
@@ -230,6 +231,9 @@ enum TextRecognizer {
     static let tileOverlap = 320
     /// Short selections are enlarged, but never past this width.
     static let maxPreparedWidth = 12_000
+    /// Tiles read at the same time. More just compete for the Neural Engine, and while macOS loads its
+    /// text model (up to a minute after an update) that competition makes reads fail.
+    static let maxParallelTiles = 4
 
     /// A recognized word (or line), in image pixels with a top-left origin.
     struct Line {
@@ -240,35 +244,67 @@ enum TextRecognizer {
     /// Recognized text in reading order (one line per row of text) plus any QR / barcode payloads.
     static func recognize(_ image: CGImage) async throws -> String {
         try await Task.detached(priority: .userInitiated) {
+            let start = Date()
             do {
                 return try read(prepare(image), tuned: true)
             } catch {
+                OCRLog.write("read of \(image.width)x\(image.height) failed after \(String(format: "%.1f", Date().timeIntervalSince(start)))s: \(error)")
                 // Retry with the untouched image and Vision's own defaults before giving up.
                 do {
                     return try read(image, tuned: false)
                 } catch {
+                    OCRLog.write("retry with defaults failed: \(error)")
                     throw TextRecognitionError.unreadable
                 }
             }
         }.value
     }
 
-    private static func read(_ image: CGImage, tuned: Bool) throws -> String {
-        let tiles = tiles(width: image.width, height: image.height)
-        var words = [[Line]](repeating: [], count: tiles.count)
-        var failure: Error?
-        let lock = NSLock()
-        DispatchQueue.concurrentPerform(iterations: tiles.count) { i in
+    /// Loads macOS's text model in the background, so the first capture after launch doesn't wait for it.
+    static func warmUp() {
+        Task.detached(priority: .background) {
+            let ctx = CGContext(data: nil, width: 320, height: 64, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
+            ctx?.setFillColor(CGColor(gray: 1, alpha: 1))
+            ctx?.fill(CGRect(x: 0, y: 0, width: 320, height: 64))
+            guard let image = ctx?.makeImage() else { return }
+            let start = Date()
             do {
-                let found = try readTile(tiles[i], of: image, tuned: tuned)
-                lock.withLock { words[i] = found }
+                try VNImageRequestHandler(cgImage: image).perform([request(tuned: true, height: 64)])
+                OCRLog.write(String(format: "warm-up done in %.1fs", Date().timeIntervalSince(start)))
             } catch {
-                lock.withLock { failure = failure ?? error }
+                OCRLog.write("warm-up failed: \(error)")
             }
         }
-        if let failure { throw failure }
+    }
 
-        var result = readingOrder(words.flatMap { $0 })
+    private static func read(_ image: CGImage, tuned: Bool) throws -> String {
+        let tiles = tiles(width: image.width, height: image.height)
+        var words = [[Line]?](repeating: nil, count: tiles.count)
+        var failures: [Int: Error] = [:]
+        let lock = NSLock()
+        for batch in stride(from: 0, to: tiles.count, by: maxParallelTiles) {
+            let indices = Array(batch..<min(batch + maxParallelTiles, tiles.count))
+            DispatchQueue.concurrentPerform(iterations: indices.count) { k in
+                let i = indices[k]
+                do {
+                    let found = try readTile(tiles[i], of: image, tuned: tuned)
+                    lock.withLock { words[i] = found }
+                } catch {
+                    lock.withLock { failures[i] = error }
+                }
+            }
+        }
+        // A tile that failed is read once more on its own; if it still fails, keep the rest.
+        for (i, error) in failures.sorted(by: { $0.key < $1.key }) {
+            OCRLog.write("tile \(i + 1)/\(tiles.count) of \(image.width)x\(image.height) failed (tuned: \(tuned)): \(error)")
+            words[i] = try? readTile(tiles[i], of: image, tuned: tuned)
+        }
+        let read = words.compactMap { $0 }
+        if read.isEmpty, let error = failures.values.first { throw error }
+
+        var result = readingOrder(read.flatMap { $0 })
         for payload in barcodes(in: image) where !result.contains(payload) { result.append(payload) }
         return result.joined(separator: "\n")
     }
@@ -428,5 +464,27 @@ enum TextRecognizer {
             rows.append([word])
         }
         return rows.map { $0.sorted { $0.rect.minX < $1.rect.minX }.map(\.text).joined(separator: " ") }
+    }
+}
+
+/// Appends OCR problems to ~/Library/Logs/Cadre/ocr.log, to diagnose failures seen on real screens.
+enum OCRLog {
+    private static let queue = DispatchQueue(label: "cadre.ocr-log")
+    static let url = FileManager.default.homeDirectoryForCurrentUser
+        .appendingPathComponent("Library/Logs/Cadre/ocr.log")
+
+    static func write(_ message: String) {
+        let line = "\(ISO8601DateFormatter().string(from: Date())) \(message)\n"
+        queue.async {
+            let fm = FileManager.default
+            try? fm.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            if let handle = try? FileHandle(forWritingTo: url) {
+                handle.seekToEndOfFile()
+                handle.write(Data(line.utf8))
+                try? handle.close()
+            } else {
+                try? Data(line.utf8).write(to: url)
+            }
+        }
     }
 }
