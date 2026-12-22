@@ -215,28 +215,125 @@ final class CaptureCoordinator {
     }
 }
 
+enum TextRecognitionError: LocalizedError {
+    case unreadable
+
+    var errorDescription: String? { "Couldn't read text in this selection." }
+}
+
 enum TextRecognizer {
+    /// Past about 1,700 pixels of width Vision becomes erratic: the same page reads fully with 24 px text
+    /// and not at all with 26 px. Up to 1,024 pixels it reads even 10 px text, so images are read in
+    /// tiles of this size.
+    static let tileSize = 1024
+    /// Tiles overlap by this much, so every word up to this wide is whole in at least one tile.
+    static let tileOverlap = 320
+    /// Short selections are enlarged, but never past this width.
+    static let maxPreparedWidth = 12_000
+
+    /// A recognized word (or line), in image pixels with a top-left origin.
+    struct Line {
+        var rect: CGRect
+        var text: String
+    }
+
     /// Recognized text in reading order (one line per row of text) plus any QR / barcode payloads.
     static func recognize(_ image: CGImage) async throws -> String {
         try await Task.detached(priority: .userInitiated) {
-            let prepared = prepare(image)
-            let text = VNRecognizeTextRequest()
-            text.recognitionLevel = .accurate
-            text.usesLanguageCorrection = true
-            // Auto-detection guesses wrong on short selections (e.g. drops French accents), so use
-            // the user's own languages, then English.
-            text.automaticallyDetectsLanguage = false
-            text.recognitionLanguages = languages(supported: (try? text.supportedRecognitionLanguages()) ?? [])
-            // The default ignores text shorter than 1/32 of the image height.
-            text.minimumTextHeight = min(1, 6 / Float(max(prepared.height, 1)))
-            let codes = VNDetectBarcodesRequest()
-            try VNImageRequestHandler(cgImage: prepared).perform([text, codes])
-
-            var lines = readingOrder(text.results ?? [])
-            let payloads = (codes.results ?? []).compactMap(\.payloadStringValue)
-            lines.append(contentsOf: payloads.filter { !lines.contains($0) })
-            return lines.joined(separator: "\n")
+            do {
+                return try read(prepare(image), tuned: true)
+            } catch {
+                // Retry with the untouched image and Vision's own defaults before giving up.
+                do {
+                    return try read(image, tuned: false)
+                } catch {
+                    throw TextRecognitionError.unreadable
+                }
+            }
         }.value
+    }
+
+    private static func read(_ image: CGImage, tuned: Bool) throws -> String {
+        let tiles = tiles(width: image.width, height: image.height)
+        var words = [[Line]](repeating: [], count: tiles.count)
+        var failure: Error?
+        let lock = NSLock()
+        DispatchQueue.concurrentPerform(iterations: tiles.count) { i in
+            do {
+                let found = try readTile(tiles[i], of: image, tuned: tuned)
+                lock.withLock { words[i] = found }
+            } catch {
+                lock.withLock { failure = failure ?? error }
+            }
+        }
+        if let failure { throw failure }
+
+        var result = readingOrder(words.flatMap { $0 })
+        for payload in barcodes(in: image) where !result.contains(payload) { result.append(payload) }
+        return result.joined(separator: "\n")
+    }
+
+    /// The words whose center this tile owns, so each word is kept exactly once.
+    private static func readTile(_ tile: Tile, of image: CGImage, tuned: Bool) throws -> [Line] {
+        guard let crop = image.cropping(to: tile.rect) else { return [] }
+        let request = request(tuned: tuned, height: crop.height)
+        try VNImageRequestHandler(cgImage: crop).perform([request])
+        let w = CGFloat(crop.width), h = CGFloat(crop.height)
+        var found: [Line] = []
+        for observation in request.results ?? [] {
+            guard let candidate = observation.topCandidates(1).first else { continue }
+            for range in wordRanges(candidate.string) {
+                guard let b = (try? candidate.boundingBox(for: range))?.boundingBox else { continue }
+                let rect = CGRect(x: tile.rect.minX + b.minX * w, y: tile.rect.minY + (1 - b.maxY) * h,
+                                  width: b.width * w, height: b.height * h)
+                if tile.owns(rect.center) { found.append(Line(rect: rect, text: String(candidate.string[range]))) }
+            }
+        }
+        return found
+    }
+
+    private static func wordRanges(_ string: String) -> [Range<String.Index>] {
+        var ranges: [Range<String.Index>] = []
+        var start: String.Index?
+        var i = string.startIndex
+        while i < string.endIndex {
+            if string[i].isWhitespace {
+                if let s = start { ranges.append(s..<i); start = nil }
+            } else if start == nil {
+                start = i
+            }
+            i = string.index(after: i)
+        }
+        if let s = start { ranges.append(s..<string.endIndex) }
+        return ranges
+    }
+
+    private static func barcodes(in image: CGImage) -> [String] {
+        guard image.width <= 8192, image.height <= 8192 else { return [] }
+        let request = VNDetectBarcodesRequest()
+        try? VNImageRequestHandler(cgImage: image).perform([request])
+        var payloads: [String] = []
+        for payload in (request.results ?? []).compactMap(\.payloadStringValue) where !payloads.contains(payload) {
+            payloads.append(payload)
+        }
+        return payloads
+    }
+
+    private static func request(tuned: Bool, height: Int) -> VNRecognizeTextRequest {
+        let request = VNRecognizeTextRequest()
+        request.recognitionLevel = .accurate
+        request.usesLanguageCorrection = true
+        guard tuned else {
+            request.automaticallyDetectsLanguage = true
+            return request
+        }
+        // Auto-detection guesses wrong on short selections (e.g. drops French accents), so use
+        // the user's own languages, then English.
+        request.automaticallyDetectsLanguage = false
+        request.recognitionLanguages = languages(supported: (try? request.supportedRecognitionLanguages()) ?? [])
+        // The default ignores text shorter than 1/32 of the image height.
+        request.minimumTextHeight = min(1, 6 / Float(max(height, 1)))
+        return request
     }
 
     /// Preferred system languages Vision supports, then English.
@@ -252,10 +349,11 @@ enum TextRecognizer {
         return result.isEmpty ? ["en-US"] : result
     }
 
-    /// Small crops (a single line, a word) are recognized far better when enlarged and given a margin.
+    /// Short crops (a single line, a word) are recognized far better when enlarged and given a margin.
     static func prepare(_ image: CGImage) -> CGImage {
-        guard image.height < 240 || image.width < 240 else { return image }
-        let factor: CGFloat = image.height < 60 ? 3 : 2
+        guard image.height < 240 else { return image }
+        let wanted: CGFloat = image.height < 60 ? 3 : 2
+        let factor = max(1, min(wanted, CGFloat(maxPreparedWidth) / CGFloat(image.width)))
         let pad = CGFloat(max(12, image.height / 2)) * factor
         let w = Int(CGFloat(image.width) * factor + pad * 2), h = Int(CGFloat(image.height) * factor + pad * 2)
         guard let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
@@ -266,6 +364,42 @@ enum TextRecognizer {
         ctx.interpolationQuality = .high
         ctx.draw(image, in: CGRect(x: pad, y: pad, width: CGFloat(image.width) * factor, height: CGFloat(image.height) * factor))
         return ctx.makeImage() ?? image
+    }
+
+    /// A piece of the image read on its own, and the part of it whose words it keeps.
+    struct Tile {
+        let rect: CGRect
+        let ownedX: Range<CGFloat>
+        let ownedY: Range<CGFloat>
+
+        func owns(_ p: CGPoint) -> Bool { ownedX.contains(p.x) && ownedY.contains(p.y) }
+    }
+
+    static func tiles(width: Int, height: Int) -> [Tile] {
+        let columns = spans(width), rows = spans(height)
+        return rows.flatMap { row in
+            columns.map { column in
+                Tile(rect: CGRect(x: column.start, y: row.start, width: column.length, height: row.length),
+                     ownedX: column.owned, ownedY: row.owned)
+            }
+        }
+    }
+
+    /// Overlapping spans covering `0..<length`; their owned ranges split it without gaps or overlap.
+    static func spans(_ length: Int) -> [(start: Int, length: Int, owned: Range<CGFloat>)] {
+        guard length > tileSize else { return [(0, length, -.infinity ..< .infinity)] }
+        var result: [(start: Int, length: Int, owned: Range<CGFloat>)] = []
+        let half = CGFloat(tileOverlap) / 2
+        var start = 0
+        while true {
+            let isLast = start + tileSize >= length
+            let size = isLast ? length - start : tileSize
+            result.append((start, size, (result.isEmpty ? -.infinity : CGFloat(start) + half)
+                ..< (isLast ? .infinity : CGFloat(start + size) - half)))
+            if isLast { break }
+            start += tileSize - tileOverlap
+        }
+        return result
     }
 
     /// Background color guess for the margin: the top-left pixel.
@@ -279,18 +413,20 @@ enum TextRecognizer {
         return CGColor(srgbRed: CGFloat(px[0]) / 255, green: CGFloat(px[1]) / 255, blue: CGFloat(px[2]) / 255, alpha: 1)
     }
 
-    /// Groups observations into rows (top to bottom), each row read left to right.
-    static func readingOrder(_ observations: [VNRecognizedTextObservation]) -> [String] {
-        let items = observations.compactMap { o in o.topCandidates(1).first.map { (box: o.boundingBox, text: $0.string) } }
-            .sorted { $0.box.midY > $1.box.midY } // Vision's origin is bottom-left
-        var rows: [[(box: CGRect, text: String)]] = []
-        for item in items {
-            if let last = rows.last?.last, abs(last.box.midY - item.box.midY) < min(last.box.height, item.box.height) * 0.5 {
-                rows[rows.count - 1].append(item)
-            } else {
-                rows.append([item])
+    /// Groups words into rows (top to bottom), each row read left to right.
+    static func readingOrder(_ words: [Line]) -> [String] {
+        var rows: [[Line]] = []
+        for word in words.sorted(by: { $0.rect.midY < $1.rect.midY }) {
+            if let row = rows.last {
+                let midY = row.map(\.rect.midY).reduce(0, +) / CGFloat(row.count)
+                let height = row.map(\.rect.height).reduce(0, +) / CGFloat(row.count)
+                if abs(word.rect.midY - midY) < (height + word.rect.height) / 4 {
+                    rows[rows.count - 1].append(word)
+                    continue
+                }
             }
+            rows.append([word])
         }
-        return rows.map { $0.sorted { $0.box.minX < $1.box.minX }.map(\.text).joined(separator: " ") }
+        return rows.map { $0.sorted { $0.rect.minX < $1.rect.minX }.map(\.text).joined(separator: " ") }
     }
 }

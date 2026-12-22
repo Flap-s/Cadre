@@ -60,11 +60,11 @@ final class TextRecognizerTests: XCTestCase {
     }
 
     /// Draws one line tightly cropped, like selecting a single line on screen.
-    private func tightLine(_ text: String, fontSize: CGFloat, padding: CGFloat) -> CGImage {
+    private func tightLine(_ text: String, fontSize: CGFloat, padding: CGFloat, minWidth: Int = 0) -> CGImage {
         let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: fontSize), .foregroundColor: NSColor.black]
         let str = NSAttributedString(string: text, attributes: attrs)
         let size = str.size()
-        let w = Int(size.width + padding * 2), h = Int(size.height + padding * 2)
+        let w = max(minWidth, Int(size.width + padding * 2)), h = Int(size.height + padding * 2)
         let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
                             space: CGColorSpace(name: CGColorSpace.sRGB)!,
                             bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
@@ -95,5 +95,78 @@ final class TextRecognizerTests: XCTestCase {
         // 10 px text on a full 1x screen (1440×900).
         let text = try await TextRecognizer.recognize(render(lines: sample, width: 1440, height: 900, fontSize: 10))
         XCTAssertTrue(text.contains("quick brown fox"), text)
+    }
+
+    // MARK: Large and unusual selections
+
+    /// Numbered lines filling the image, light on dark like a dark-mode page.
+    private func page(width: Int, height: Int, fontSize: CGFloat) -> (image: CGImage, lines: Int) {
+        let ctx = CGContext(data: nil, width: width, height: height, bitsPerComponent: 8, bytesPerRow: 0,
+                            space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                            bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+        ctx.setFillColor(NSColor(srgbRed: 0.07, green: 0.07, blue: 0.09, alpha: 1).cgColor)
+        ctx.fill(CGRect(x: 0, y: 0, width: width, height: height))
+        NSGraphicsContext.current = NSGraphicsContext(cgContext: ctx, flipped: false)
+        let attrs: [NSAttributedString.Key: Any] = [.font: NSFont.systemFont(ofSize: fontSize),
+                                                    .foregroundColor: NSColor(white: 0.78, alpha: 1)]
+        var y = CGFloat(height) - fontSize * 2, n = 0
+        while y > fontSize {
+            n += 1
+            NSAttributedString(string: "Line \(n) of the Trakt API requirements and branding guidelines.", attributes: attrs)
+                .draw(at: CGPoint(x: 40, y: y))
+            y -= fontSize * 1.9
+        }
+        NSGraphicsContext.current = nil
+        return (ctx.makeImage()!, n)
+    }
+
+    /// The reported failure: one line selected across a whole Retina screen used to be enlarged past
+    /// Vision's 8192-pixel limit.
+    func testFullWidthRetinaLine() async throws {
+        let text = try await TextRecognizer.recognize(tightLine(
+            "to the Trakt API requirements, including the branding and usage guidelines, which apply to every app.",
+            fontSize: 26, padding: 6, minWidth: 3456))
+        XCTAssertTrue(text.contains("Trakt API requirements"), text)
+    }
+
+    func testFiveKScreen() async throws {
+        let (image, count) = page(width: 5120, height: 2880, fontSize: 26)
+        let lines = try await TextRecognizer.recognize(image).split(separator: "\n")
+        XCTAssertGreaterThan(lines.count, count * 8 / 10, "only \(lines.count) of \(count) lines")
+    }
+
+    func testTallScrollingCaptureReadsEveryLineOnceInOrder() async throws {
+        let (image, count) = page(width: 2000, height: 20000, fontSize: 26)
+        let lines = try await TextRecognizer.recognize(image).split(separator: "\n").map(String.init)
+        let numbers = lines.compactMap { line -> Int? in
+            guard let range = line.range(of: #"Line (\d+)"#, options: .regularExpression) else { return nil }
+            return Int(line[range].dropFirst(5))
+        }
+        XCTAssertGreaterThan(numbers.count, count * 9 / 10, "only \(numbers.count) of \(count) lines")
+        XCTAssertEqual(numbers, numbers.sorted(), "lines out of order")
+        XCTAssertEqual(Set(numbers).count, numbers.count, "duplicated lines at band edges")
+    }
+
+    func testTilesStaySmallAndOwnEachPixelOnce() {
+        for length in [100, 1024, 1025, 3456, 5120, 20000] {
+            let spans = TextRecognizer.spans(length)
+            XCTAssertEqual(spans.first?.start, 0)
+            XCTAssertEqual(spans.last.map { $0.start + $0.length }, length)
+            for span in spans { XCTAssertLessThanOrEqual(span.length, TextRecognizer.tileSize) }
+            for x in stride(from: 0, to: length, by: 5) {
+                XCTAssertEqual(spans.filter { $0.owned.contains(CGFloat(x)) }.count, 1, "pixel \(x) of \(length)")
+            }
+        }
+    }
+
+    /// Short selections are enlarged without exploding in size.
+    func testPreparedImagesStayBounded() {
+        for (w, h) in [(4, 4), (3456, 40), (6016, 30), (80, 6000), (12000, 200)] {
+            let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8, bytesPerRow: 0,
+                                space: CGColorSpace(name: CGColorSpace.sRGB)!,
+                                bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)!
+            let prepared = TextRecognizer.prepare(ctx.makeImage()!)
+            XCTAssertLessThanOrEqual(prepared.width, TextRecognizer.maxPreparedWidth + 2000, "\(w)x\(h)")
+        }
     }
 }

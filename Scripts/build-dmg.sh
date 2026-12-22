@@ -31,10 +31,14 @@ xcrun SetFile -a C "$MOUNT" 2>/dev/null || true
 
 # Window layout. Positions match Scripts/make-dmg-background.swift: 660×420 of content, plus the
 # 28 pt title bar that Finder's bounds include.
+# The background alias is made outside Finder's tell block: inside it, Finder's own alias/file
+# classes make the conversion fail now and then.
 osascript <<APPLESCRIPT
+set backgroundImage to (POSIX file "$MOUNT/.background/background.tiff") as alias
 tell application "Finder"
   tell disk "$VOLUME"
     open
+    delay 1
     set current view of container window to icon view
     set toolbar visible of container window to false
     set statusbar visible of container window to false
@@ -45,7 +49,15 @@ tell application "Finder"
     set text size of viewOptions to 13
     set shows item info of viewOptions to false
     set shows icon preview of viewOptions to false
-    set background picture of viewOptions to (POSIX file "$MOUNT/.background/background.tiff" as alias)
+    repeat with attempt from 1 to 3
+      try
+        set background picture of viewOptions to backgroundImage
+        exit repeat
+      on error errorMessage
+        if attempt is 3 then error errorMessage
+        delay 1
+      end try
+    end repeat
     set position of item "Cadre.app" of container window to {180, 215}
     set position of item "Applications" of container window to {480, 215}
     set extension hidden of item "Cadre.app" to true
