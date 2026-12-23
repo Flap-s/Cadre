@@ -268,25 +268,53 @@ enum TextRecognizer {
     /// Recognized text in reading order (one line per row of text) plus any QR / barcode payloads.
     static func recognize(_ image: CGImage) async throws -> String {
         try await Task.detached(priority: .userInitiated) {
-            let start = Date()
             do {
-                return try read(prepare(image), tuned: true)
+                return try recognizeInProcess(image, timeout: inProcessTimeout)
             } catch {
-                OCRLog.write("read of \(image.width)x\(image.height) failed after \(String(format: "%.1f", Date().timeIntervalSince(start)))s: \(error)")
-                // Retry with the untouched image and Vision's own defaults before giving up.
+                // A Cadre left open across sleep keeps a Neural Engine context that fails every read
+                // ("e5rtError … 13"); a fresh process gets a new one.
+                OCRLog.write("in-process read of \(image.width)x\(image.height) failed: \(error); retrying in a fresh process")
                 do {
-                    return try read(image, tuned: false)
+                    return try OCRHelper.recognize(image)
                 } catch {
-                    OCRLog.write("retry with defaults failed: \(error)")
+                    OCRLog.write("fresh-process read failed: \(error)")
                     throw TextRecognitionError.unreadable
                 }
             }
         }.value
     }
 
-    /// Loads macOS's text model in the background, so the first capture after launch doesn't wait for it.
+    /// How long to wait for a read in the app before handing it to a fresh process.
+    static let inProcessTimeout: TimeInterval = 20
+
+    /// Reads in this process, retrying with Vision's defaults once. Gives up after `timeout`.
+    static func recognizeInProcess(_ image: CGImage, timeout: TimeInterval? = nil) throws -> String {
+        let work = {
+            do {
+                return try read(prepare(image), tuned: true)
+            } catch {
+                OCRLog.write("read of \(image.width)x\(image.height) failed: \(error)")
+                return try read(image, tuned: false)
+            }
+        }
+        guard let timeout else { return try work() }
+        var result: Result<String, Error>?
+        let done = DispatchSemaphore(value: 0)
+        DispatchQueue.global(qos: .userInitiated).async {
+            result = Result { try work() }
+            done.signal()
+        }
+        guard done.wait(timeout: .now() + timeout) == .success, let result else {
+            throw UpdateError.message("no answer after \(Int(timeout)) s")
+        }
+        return try result.get()
+    }
+
+    /// Prepares macOS's text model at launch, so the first capture doesn't wait for it. Not at background
+    /// priority: macOS then defers compiling the model for minutes (6.6 min measured on battery), and
+    /// captures made meanwhile wait behind it.
     static func warmUp() {
-        Task.detached(priority: .background) {
+        Task.detached(priority: .userInitiated) {
             let ctx = CGContext(data: nil, width: 320, height: 64, bitsPerComponent: 8, bytesPerRow: 0,
                                 space: CGColorSpace(name: CGColorSpace.sRGB)!,
                                 bitmapInfo: CGImageAlphaInfo.premultipliedLast.rawValue)
@@ -534,5 +562,68 @@ enum OCRLog {
                 try? Data(line.utf8).write(to: url)
             }
         }
+    }
+}
+
+/// Reads text in a short-lived copy of Cadre (`Cadre --ocr-helper image.png`), which gets a fresh
+/// Neural Engine context when the app's own one has gone bad.
+enum OCRHelper {
+    static let flag = "--ocr-helper"
+
+    /// In the helper process: reads the image named on the command line, prints the text and exits.
+    /// Returns false (and does nothing) when Cadre was launched normally.
+    static func runIfRequested() -> Bool {
+        let args = CommandLine.arguments
+        guard args.count >= 3, args[1] == flag else { return false }
+        guard let loaded = CGImage.load(from: URL(fileURLWithPath: args[2])) else {
+            FileHandle.standardError.write(Data("cannot read image".utf8))
+            exit(2)
+        }
+        do {
+            let text = try TextRecognizer.recognizeInProcess(loaded.image)
+            FileHandle.standardOutput.write(Data(text.utf8))
+            exit(0)
+        } catch {
+            FileHandle.standardError.write(Data("\(error)".utf8))
+            exit(1)
+        }
+    }
+
+    /// In the app: reads `image` in a fresh process.
+    static func recognize(_ image: CGImage, executable: URL? = Bundle.main.executableURL,
+                          timeout: TimeInterval = 90) throws -> String {
+        guard let executable, executable.lastPathComponent == "Cadre" else {
+            throw UpdateError.message("no Cadre executable to run")
+        }
+        let file = FileManager.default.temporaryDirectory.appendingPathComponent("cadre-ocr-\(UUID().uuidString).png")
+        guard let data = image.encoded(as: .png, scale: 1) else { throw UpdateError.message("cannot encode image") }
+        try data.write(to: file)
+        defer { try? FileManager.default.removeItem(at: file) }
+
+        let process = Process()
+        process.executableURL = executable
+        process.arguments = [flag, file.path]
+        let out = Pipe(), err = Pipe()
+        process.standardOutput = out
+        process.standardError = err
+        let finished = DispatchSemaphore(value: 0)
+        process.terminationHandler = { _ in finished.signal() }
+        try process.run()
+
+        // Read while it runs, so a long result can't fill the pipe and stall the helper.
+        var output = Data(), errors = Data()
+        let reading = DispatchGroup()
+        DispatchQueue.global().async(group: reading) { output = out.fileHandleForReading.readDataToEndOfFile() }
+        DispatchQueue.global().async(group: reading) { errors = err.fileHandleForReading.readDataToEndOfFile() }
+
+        guard finished.wait(timeout: .now() + timeout) == .success else {
+            process.terminate()
+            throw UpdateError.message("helper gave no answer after \(Int(timeout)) s")
+        }
+        reading.wait()
+        guard process.terminationStatus == 0 else {
+            throw UpdateError.message(String(decoding: errors, as: UTF8.self))
+        }
+        return String(decoding: output, as: UTF8.self)
     }
 }
