@@ -169,4 +169,11 @@ final class TextRecognizerTests: XCTestCase {
             XCTAssertLessThanOrEqual(prepared.width, TextRecognizer.maxPreparedWidth + 2000, "\(w)x\(h)")
         }
     }
+
+    /// The Neural Engine fails every read once an app has been open across sleep ("e5rtError … 13")
+    /// and makes the first read wait close to a minute after each update: it comes last.
+    func testGPUFirstNeuralEngineLast() {
+        XCTAssertEqual(TextRecognizer.engines.first, .gpu)
+        XCTAssertEqual(TextRecognizer.Engine.allCases.last, .neuralEngine)
+    }
 }

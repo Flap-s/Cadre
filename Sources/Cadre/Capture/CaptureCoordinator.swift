@@ -1,4 +1,5 @@
 import AppKit
+import CoreML
 import Vision
 
 /// Orchestrates every capture mode and what happens after a capture.
@@ -231,9 +232,32 @@ enum TextRecognizer {
     static let tileOverlap = 320
     /// Short selections are enlarged, but never past this width.
     static let maxPreparedWidth = 12_000
-    /// Tiles read at the same time. More just compete for the Neural Engine, and while macOS loads its
-    /// text model (up to a minute after an update) that competition makes reads fail.
+    /// Tiles read at the same time.
     static let maxParallelTiles = 4
+
+    /// Where Vision runs the text model. The Neural Engine compiles the model first (close to a minute
+    /// after each Cadre update) and, in an app left open across sleep, starts failing every read with
+    /// "e5rtError … 13". The GPU and CPU read just as fast without either problem, so they come first.
+    enum Engine: CaseIterable {
+        case gpu, cpu, neuralEngine
+    }
+
+    private static let engineLock = NSLock()
+    /// The first engine to try; moves down the list when one fails, for the rest of the session.
+    private static var firstEngine = 0
+
+    static var engines: [Engine] {
+        let first = engineLock.withLock { firstEngine }
+        return Array(Engine.allCases[first...])
+    }
+
+    private static func engineFailed(_ engine: Engine) {
+        engineLock.withLock {
+            if let i = Engine.allCases.firstIndex(of: engine), i == firstEngine, i < Engine.allCases.count - 1 {
+                firstEngine = i + 1
+            }
+        }
+    }
 
     /// A recognized word (or line), in image pixels with a top-left origin.
     struct Line {
@@ -271,7 +295,7 @@ enum TextRecognizer {
             guard let image = ctx?.makeImage() else { return }
             let start = Date()
             do {
-                try VNImageRequestHandler(cgImage: image).perform([request(tuned: true, height: 64)])
+                try VNImageRequestHandler(cgImage: image).perform([request(tuned: true, height: 64, engine: engines[0])])
                 OCRLog.write(String(format: "warm-up done in %.1fs", Date().timeIntervalSince(start)))
             } catch {
                 OCRLog.write("warm-up failed: \(error)")
@@ -312,8 +336,21 @@ enum TextRecognizer {
     /// The words whose center this tile owns, so each word is kept exactly once.
     private static func readTile(_ tile: Tile, of image: CGImage, tuned: Bool) throws -> [Line] {
         guard let crop = image.cropping(to: tile.rect) else { return [] }
-        let request = request(tuned: tuned, height: crop.height)
-        try VNImageRequestHandler(cgImage: crop).perform([request])
+        var request: VNRecognizeTextRequest!
+        var lastError: Error?
+        for engine in engines {
+            request = Self.request(tuned: tuned, height: crop.height, engine: engine)
+            do {
+                try VNImageRequestHandler(cgImage: crop).perform([request])
+                lastError = nil
+                break
+            } catch {
+                OCRLog.write("\(engine) failed: \(error)")
+                engineFailed(engine)
+                lastError = error
+            }
+        }
+        if let lastError { throw lastError }
         let w = CGFloat(crop.width), h = CGFloat(crop.height)
         var found: [Line] = []
         for observation in request.results ?? [] {
@@ -355,10 +392,21 @@ enum TextRecognizer {
         return payloads
     }
 
-    private static func request(tuned: Bool, height: Int) -> VNRecognizeTextRequest {
+    private static func request(tuned: Bool, height: Int, engine: Engine) -> VNRecognizeTextRequest {
         let request = VNRecognizeTextRequest()
         request.recognitionLevel = .accurate
         request.usesLanguageCorrection = true
+        if let stages = try? request.supportedComputeStageDevices {
+            for (stage, devices) in stages {
+                let device = devices.first { device in
+                    switch (device, engine) {
+                    case (.gpu, .gpu), (.cpu, .cpu), (.neuralEngine, .neuralEngine): return true
+                    default: return false
+                    }
+                }
+                if let device { request.setComputeDevice(device, for: stage) }
+            }
+        }
         guard tuned else {
             request.automaticallyDetectsLanguage = true
             return request
